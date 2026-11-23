@@ -1,32 +1,29 @@
 # SinkSharp
 
-**High-performance structured logging for .NET 9 — MEL-compatible, async-first, production-grade.**
+**High-performance structured logging for .NET 9 and .NET 10 — MEL-compatible, async-first, production-grade.**
 
 [![NuGet](https://img.shields.io/nuget/v/SinkSharp.Core.svg)](https://www.nuget.org/packages/SinkSharp.Core)
 [![NuGet Downloads](https://img.shields.io/nuget/dt/SinkSharp.Core.svg)](https://www.nuget.org/packages/SinkSharp.Core)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/SinkSharp/.github/blob/main/profile/LICENSE)
 
 ---
-# Dashboard UI (Sample Log Entries)
-<img width="1917" height="912" alt="image" src="https://github.com/user-attachments/assets/ce25053c-8719-483c-bf8e-797c24accf2e" />
----
 
 ## Why SinkSharp?
 
 | Metric | SinkSharp | Serilog | Result |
 |---|---|---|---|
-| Hot path no enrichers | 843 ns | 2,672 ns | **3.2× faster** |
-| Hot path all enrichers | 795 ns | 2,672 ns | **3.0× faster** |
-| P95 mixed load | 1.82 µs | 3.70 µs | **2.0× lower tail** |
-| P99 mixed load | 1.33 µs mean | 2.82 µs mean | **2.1× faster** |
-| Allocation 0 props | 80 B | 161 B | **50% less** |
-| Allocation 3 props | 341 B | 473 B | **28% less** |
-| Lock contentions @ 4 threads | ~0 | 1,575 | **Near-zero** |
-| Caller blocked by slow sink | No (715 ns) | Yes | **Async isolated** |
-| Producer scaling 4 threads | 3.2 ms | 31.1 ms | **9.7× faster** |
-| E2E durability 32 producers | 0 events lost | — | **Verified zero loss** |
+| Hot path, 0 properties | 530.5 ns | 3,038.1 ns | **5.7× faster** |
+| Hot path, 1 property | 1,102.6 ns | 2,212.0 ns | **2.0× faster** |
+| Hot path, 3 properties | 1,457.6 ns | 3,078.9 ns | **2.1× faster** |
+| Allocation, 0 properties | 114 B | 161 B | **29% less** |
+| Allocation, 1 property | 192 B | 360 B | **47% less** |
+| Allocation, 3 properties | 365 B | 472 B | **23% less** |
+| Concurrent throughput, 4 threads | 3.893 ms | 12.251 ms | **3.1× faster** |
+| Producer scaling, 32 producers | 19.794 ms | 35.701 ms | **1.8× faster** |
+| Caller latency, 10ms slow sink (vs plain sync Serilog) | 1.480 µs | 10,095.253 µs | **Caller not blocked** |
+| E2E durability, all 9 producer/sink combinations | 0 events lost | — | **Verified zero loss** |
 
-Measured on .NET 9.0.20, Windows 11, X64 RyuJIT AVX2. Comparison vs Serilog buffered file sink.
+Measured on GitHub Actions CI (AMD EPYC 7763, 2 logical cores / 1 physical core, Ubuntu 26.04.1 LTS), .NET 9.0.23 runtime, BenchmarkDotNet v0.15.8. Comparison vs Serilog's plain buffered file sink unless noted.
 See [benchmarks/README.md](benchmarks/README.md) for full methodology and raw numbers.
 
 ---
@@ -42,6 +39,8 @@ See [benchmarks/README.md](benchmarks/README.md) for full methodology and raw nu
 | [SinkSharp.Sinks.Dashboard.Redis](src/SinkSharp.Sinks.Dashboard.Redis) | [![NuGet](https://img.shields.io/nuget/v/SinkSharp.Sinks.Dashboard.Redis.svg)](https://www.nuget.org/packages/SinkSharp.Sinks.Dashboard.Redis) | Shared, persistent dashboard history on Redis Streams |
 | [SinkSharp.Enrichers.Azure](src/SinkSharp.Enrichers.Azure) | [![NuGet](https://img.shields.io/nuget/v/SinkSharp.Enrichers.Azure.svg)](https://www.nuget.org/packages/SinkSharp.Enrichers.Azure) | Azure context (region, resource group, pod) |
 | [SinkSharp.Sinks.OpenTelemetry](src/SinkSharp.Sinks.OpenTelemetry) | [![NuGet](https://img.shields.io/nuget/v/SinkSharp.Sinks.OpenTelemetry.svg)](https://www.nuget.org/packages/SinkSharp.Sinks.OpenTelemetry) | OTLP log export + distributed tracing — Jaeger, Grafana Loki, Datadog, New Relic, Azure Monitor |
+| [SinkSharp.Sinks.Slack](src/SinkSharp.Sinks.Slack) | [![NuGet](https://img.shields.io/nuget/v/SinkSharp.Sinks.Slack.svg)](https://www.nuget.org/packages/SinkSharp.Sinks.Slack) | Push alerting — Slack Incoming Webhook, no OAuth or bot token |
+| [SinkSharp.Sinks.MicrosoftTeams](src/SinkSharp.Sinks.MicrosoftTeams) | [![NuGet](https://img.shields.io/nuget/v/SinkSharp.Sinks.MicrosoftTeams.svg)](https://www.nuget.org/packages/SinkSharp.Sinks.MicrosoftTeams) | Push alerting — Teams channel Workflow webhook, Adaptive Card |
 
 ---
 
@@ -198,14 +197,19 @@ Open the dashboard on any pod and it replays the recent events of every pod; **L
 ```
 Caller thread (your code)
     │
-    ▼ Log()  ← returns immediately, caller never blocks (~850 ns including enrichment)
-Striped async channel queue (1 channel per CPU core, max 16)
+    ▼ Log()  ← returns immediately, caller never blocks (~530 ns, 0 properties)
+    │   Captures CorrelationId + any registered HttpContext-dependent values
+    │   (RequestId, UserContext, RequestPath, ElapsedTime) HERE, on this thread —
+    │   AsyncLocal/HttpContext aren't visible once control moves to the drainer
+    │
+Striped async channel queue (1 channel per CPU core, max 16; a single
+channel on a 2-core-or-smaller machine — see "Queue capacity" below)
     │   Bounded (DropOldest) for Info / Debug / Warn
     │   Unbounded for Error / Critical — never dropped
     │
     ▼ Background drainer (thread pool)
 SinkSharp pipeline
-    ├── Enrichers (CorrelationId, Environment, PII masking, Azure context, user context)
+    ├── Enrichers (Environment, PII masking, Azure context, custom enrichers)
     ├── Formatter (message template rendering)
     └── Sinks (Console, File, Dashboard — all called on drainer thread)
 ```
@@ -216,6 +220,35 @@ SinkSharp pipeline
 - Object pooling — LogEvent objects reused across calls, reducing GC pressure
 - MessageTemplate cached after first parse — zero repeated parsing cost
 - Sampler runs inside `IsEnabled()` — dropped events cost nothing (no allocation)
+
+### Queue capacity & backpressure
+
+`QueueCapacity` (default 50,000) bounds the Info/Debug/Warn channel. **Error and
+Critical events bypass it entirely** — they use a separate unbounded channel and
+are never dropped, no matter how full the rest of the queue gets.
+
+The queue is striped across CPU cores (one per core, up to 16; a single
+stripe on a 2-core-or-smaller machine) so producer threads never contend on
+a single channel. As of 1.0.11, `QueueCapacity` is a single shared budget
+gated by one occupancy counter across all stripes — not split per stripe —
+so whichever stripe(s) actually receive traffic can use the whole budget,
+even under an uneven burst concentrated on just a few of them. (Earlier
+versions split capacity evenly per stripe instead; see the CHANGELOG for
+what changed.) A floor of 1,000 applies to the total configured capacity,
+not per stripe.
+
+```csharp
+.QueueCapacity(250_000)   // the full budget shared across all stripes
+```
+
+Dropped events always increment `TotalDropped` — nothing is lost silently or
+double-counted — and are returned to the internal object pool rather than left
+for the GC. Wire `TotalDropped` into your monitoring so a too-tight capacity
+shows up as a metric in production, not a surprise:
+
+```csharp
+var dropped = sinkSharpQueue.TotalDropped; // expose via your health check / metrics sink
+```
 
 ---
 
@@ -370,6 +403,33 @@ Every log record arrives at your backend carrying `CorrelationId`, `UserId`, `Re
 
 See [SinkSharp.Sinks.OpenTelemetry](src/SinkSharp.Sinks.OpenTelemetry) for the full reference and [SinkSharp.OpenTelemetrySample](samples/SinkSharp.OpenTelemetrySample) for a working Docker Compose setup.
 
+---
+
+## Alerting — Slack / Teams
+
+Push notifications for the handful of events someone needs to see right now, alongside the Dashboard's pull model for browsing everything. Two thin sinks, no OAuth, no bot token — just a webhook URL. Pair either with a per-sink minimum level so only Error/Critical reaches the channel.
+
+```bash
+dotnet add package SinkSharp.Sinks.Slack
+dotnet add package SinkSharp.Sinks.MicrosoftTeams
+```
+
+```csharp
+builder.Services.AddSinkSharp(options => options
+    .WriteTo(new ColoredConsoleSink())
+    .WriteTo(new SlackWebhookSink(new SlackWebhookSinkOptions
+    {
+        WebhookUrl = builder.Configuration["Slack:WebhookUrl"]!,
+    }), LogLevel.Error)
+    .WriteTo(new TeamsWebhookSink(new TeamsWebhookSinkOptions
+    {
+        WebhookUrl = builder.Configuration["Teams:WebhookUrl"]!,
+    }), LogLevel.Error));
+```
+
+Each message carries a level badge, the rendered message, category/timestamp/correlation-id fields, and the exception as a code block (Slack) or monospace block (Teams). The Teams sink targets the current channel **Workflow** webhook — today's supported way to post into a channel.
+
+See [SinkSharp.Sinks.Slack](src/SinkSharp.Sinks.Slack) and [SinkSharp.Sinks.MicrosoftTeams](src/SinkSharp.Sinks.MicrosoftTeams) for the full reference, and [SinkSharp.WebhookAlertSample](samples/SinkSharp.WebhookAlertSample) for a runnable example against a real webhook.
 
 ---
 

@@ -1,3 +1,48 @@
+## [SinkSharp.Core 1.0.11] — 2026-11-23 — Shutdown-drain correctness, queue concurrency fixes, and hardening
+
+### Fixed
+- **Capacity is now a single global budget shared across all stripes**, gating every write against the FULL configured capacity instead of splitting an even slice (`capacity / stripeCount`) to each stripe. Whichever stripe(s) actually receive traffic — which under the .NET ThreadPool's gradual thread growth can be far fewer than `stripeCount` during a burst — can now draw on the whole configured budget rather than hitting an individual 1/N-sized limit while other stripes sit on unused capacity. Verified via `EndToEndDurabilityBenchmark`: a 16-stripe queue under 32 producers, which previously used only 4-5 stripes in practice and dropped 500-5,500 events despite nowhere near exhausting total configured capacity, now shows zero drops across Producers=1/8/32 on both a 2-logical-core CI runner and a 20-logical-core workstation.
+- **Dropped events are now returned to the internal object pool for reuse** instead of becoming GC garbage — this matters most under heavy concurrent load, where returning the event keeps the pool doing its job instead of being forced to allocate fresh instances.
+- **Shutdown drains the rest of a batch without per-event exceptions.** `LogPipeline.ProcessAsync()` now substitutes `CancellationToken.None` immediately when cancellation has already fired before the call even starts, instead of throwing and catching an `OperationCanceledException` per event. Previously, every event after the first one in a post-shutdown drain batch hit the same already-cancelled token and threw individually.
+- **Stripe assignment now spreads threads evenly.** Stripe assignment changed from `Thread.CurrentThread.ManagedThreadId % stripeCount` to round-robin assignment cached per thread, so a stripe isn't handed to a second thread until every other stripe has already been claimed once. Still exactly one stripe per thread for the queue's lifetime — the property that gives a thread's own sequential log calls their in-order delivery guarantee.
+- **Concurrent throughput improved on low-core machines by removing the parallel "rescue queue"** (a `ConcurrentQueue` mirroring every enqueued event, kept only so `DrainAndStopAsync` could recover events after a cancelled drain loop). Confirmed against the BCL source that it was never actually needed — `BoundedChannelReader.TryRead` already checks the channel's real contents directly, and cancelling a read never touches items already buffered. Removing the mirror eliminates a second write and a second set of atomics on every single `Enqueue()` call. The improvement is measured, not just theoretical: on a 2-logical-core CI runner, `AsyncWrapperConcurrencyBenchmark`'s drop rate at 32 concurrent producers fell from roughly 25% to under 2% — the extra per-event write had been stealing cycles from the one drain loop a 2-core box can't spare.
+- `AsyncLogQueue.DrainAndStopAsync()` now delivers every event exactly once, even when the drain's shutdown cancellation lands mid-flight — across both a single-sink pipeline and a multi-sink fan-out, including when a fast sink (e.g. the console sink) and a slower sink (e.g. a webhook HTTP call) are wired to the same event and the slower one is still in flight when shutdown cancellation fires.
+- `LogPipeline.ProcessAsync()` awaits each sink's task individually instead of `Task.WhenAll`, and retries — with `CancellationToken.None` — only the sink(s) that were genuinely cut short by cancellation. A sink that already completed, fast or slow, is never invoked again for that event.
+
+### Changed
+- **Now multi-targets `net10.0` and `net9.0`** (previously `net9.0` only). .NET 9 reached end of support on 2026-11-10; .NET 10 is the current LTS (supported through November 2028). Multi-targeting means this package keeps installing cleanly for projects still on .NET 9 while also building a native `net10.0` assembly for projects that have moved — a single-TFM bump to `net10.0` would have broken installation for every `net9.0` consumer outright, since NuGet only allows a package to be consumed by an equal-or-newer target framework, never an older one. All other SinkSharp packages (Sinks.*, Dashboard, Dashboard.Redis, Enrichers.Azure), the test projects, every sample under `samples/`, and the benchmark project move to the same `net10.0;net9.0` pair in this release. One usage note: multi-targeting an *executable* project (a sample, or the benchmark harness) means `dotnet run` alone no longer picks a framework automatically — it now needs `dotnet run -f net10.0` (or `-f net9.0`). Updated in `samples/README.md` and `benchmarks/README.md`; if you had `dotnet run` scripted or memorized for a sample, add `-f net10.0`.
+- On machines with 2 or fewer logical cores, the queue now uses a single stripe instead of attempting to stripe at all — avoiding pure drain-loop coordination overhead (a second `ReadAllAsync` loop, a second set of atomic counters) that bought no real parallelism payoff on that little hardware. Confirmed via `AsyncWrapperConcurrencyBenchmark` on a 2-core CI runner. No behavior change on any machine with 3+ cores.
+- `QueueCapacity` is now a single shared budget across all stripes rather than being divided evenly per stripe (a direct consequence of the capacity fix above). If you were previously sizing `QueueCapacity` with 2-5x headroom for extra safety margin, that's no longer necessary — size it to your actual expected peak burst.
+
+### Added
+- Regression tests covering a fast sink alongside a slow, cancellable sink sharing a fan-out during drain (`DrainAndStopAsync_CancelsMidFanOut_DeliversEveryEventExactlyOnceToEverySink`), a single-sink pipeline with an event still in flight at shutdown (`DrainAndStopAsync_CancelsMidSingleSink_NeverLosesTheInFlightEvent`), and two tests covering recovery of events still sitting in the channel (not yet dequeued) at shutdown, for both non-critical and critical channels — every event reaches every sink exactly once, with no exceptions.
+
+---
+
+## [SinkSharp.Sinks.Slack 1.0.0] — 2026-11-22 — Initial release
+
+### Added
+- `SlackWebhookSink` — posts log events to a Slack channel via an Incoming Webhook URL. No OAuth app, no bot token.
+- Block Kit message: level badge, rendered message, a fields row (category, UTC timestamp, correlation ID when present), and the exception as a code block.
+- Message text falls back to the raw message template if `RenderedMessage` hasn't been populated yet (only relevant if the sink is driven outside the standard pipeline), so every message posted to Slack is always meaningful.
+- JSON payload no longer `\uXXXX`-escapes emoji and non-ASCII punctuation (e.g. "…") — Slack decodes both forms identically, this is purely for readable logs/network captures while debugging.
+- One retry with short back-off (300ms, 600ms, …) on a transient failure, configurable via `MaxRetries`; a persistent failure throws so the pipeline's own sink-failure handling logs and counts it, the same as any other sink.
+- Short default HTTP timeout (5s) so a hung webhook call doesn't stall that event's sink fan-out. `SlackWebhookSinkOptions.HttpClient` lets you bring your own (e.g. from `IHttpClientFactory`).
+- Intended as a push alerting channel alongside the Dashboard's pull model — pair it with a per-sink minimum level (usually `LogLevel.Error`) so only what someone needs to see right now reaches the channel.
+
+---
+
+## [SinkSharp.Sinks.MicrosoftTeams 1.0.0] — 2026-11-22 — Initial release
+
+### Added
+- `TeamsWebhookSink` — posts log events to a Microsoft Teams channel as an Adaptive Card, via a channel Workflow webhook, today's supported way to post into a channel.
+- Card: level badge, rendered message, a fact set (category, UTC timestamp, correlation ID when present), and the exception as a monospace block.
+- Message text falls back to the raw message template if `RenderedMessage` hasn't been populated yet (only relevant if the sink is driven outside the standard pipeline), so every card posted to Teams is always meaningful.
+- JSON payload no longer `\uXXXX`-escapes emoji and non-ASCII punctuation (e.g. "…") — Teams decodes both forms identically, this is purely for readable logs/network captures while debugging.
+- Same retry, timeout and `HttpClient` override behaviour as `SinkSharp.Sinks.Slack` — see above.
+
+---
+
 ## [SinkSharp.Sinks.Dashboard 1.1.0] — 2026-11-16 — History store, Load older, resilient live stream
 
 ### Security
