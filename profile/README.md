@@ -32,7 +32,7 @@ See [benchmarks/README.md](benchmarks/README.md) for full methodology and raw nu
 
 | Package | Version | Purpose |
 |---|---|---|
-| [SinkSharp.Core](src/SinkSharp.Core) | [![NuGet](https://img.shields.io/nuget/v/SinkSharp.Core.svg)](https://www.nuget.org/packages/SinkSharp.Core) | Core pipeline, enrichers, MEL adapter |
+| [SinkSharp.Core](src/SinkSharp.Core) | [![NuGet](https://img.shields.io/nuget/v/SinkSharp.Core.svg)](https://www.nuget.org/packages/SinkSharp.Core) | Core pipeline, enrichers, MEL adapter, appsettings.json MinimumLevel config |
 | [SinkSharp.Sinks.Console](src/SinkSharp.Sinks.Console) | [![NuGet](https://img.shields.io/nuget/v/SinkSharp.Sinks.Console.svg)](https://www.nuget.org/packages/SinkSharp.Sinks.Console) | Coloured structured console output |
 | [SinkSharp.Sinks.File](src/SinkSharp.Sinks.File) | [![NuGet](https://img.shields.io/nuget/v/SinkSharp.Sinks.File.svg)](https://www.nuget.org/packages/SinkSharp.Sinks.File) | Rolling JSONL file sink (CLEF format) |
 | [SinkSharp.Sinks.Dashboard](src/SinkSharp.Sinks.Dashboard) | [![NuGet](https://img.shields.io/nuget/v/SinkSharp.Sinks.Dashboard.svg)](https://www.nuget.org/packages/SinkSharp.Sinks.Dashboard) | Embedded real-time web dashboard |
@@ -264,6 +264,11 @@ builder.Services.AddSinkSharp(options => options
     .MinimumLevelFor("Microsoft.AspNetCore", LogLevel.Warning)
     .MinimumLevelFor("System", LogLevel.Error)
 
+    // Or bind minimum levels from appsettings.json instead (v1.1.0) — whichever call
+    // runs last in the chain wins for a given category, so this can precede or follow
+    // the code-based calls above
+    // .ReadFrom(builder.Configuration)
+
     // Sampling (v1.0.9) — drop Debug / Info before enqueue to reduce noise at scale
     // Warning / Error / Critical are never sampled; always pass through
     .WithSampling(rate: 0.10, maxLevel: LogLevel.Debug)   // keep 10% of Debug
@@ -293,6 +298,9 @@ builder.Services.AddSinkSharp(options => options
     // Azure enricher — requires SinkSharp.Enrichers.Azure package
     .WithAzureContext()                           // AzureRegion, ResourceGroup, Slot, Pod, etc.
 
+    // Fixed property on every event — captured once at registration (v1.2.0)
+    .WithProperty("Application", "Campaign.Api")
+
     // Event filter — drops events before enqueue, zero allocation for dropped events
     .Filter(e => !e.MessageTemplate.Contains("health"))
     .Filter(e => e.Level >= LogLevel.Warning || e.Category.StartsWith("MyApp"))
@@ -318,10 +326,49 @@ builder.Services.AddHttpContextAccessor();
 // Web API / Minimal API: X-Correlation-Id header lifecycle + ElapsedTime stopwatch
 app.UseSinkSharp();
 
+// One structured summary line per request — method, path, status, elapsed time (v1.2.0)
+app.UseSinkSharpRequestLogging(opts =>
+{
+    opts.EnrichDiagnosticContext = (diag, httpCtx) =>
+        diag.Set("TraceId", httpCtx.TraceIdentifier);
+});
+
+// Ambient properties for a block of related log calls (shipped earlier, documented v1.2.0)
+// PushProperty is on ISinkSharpLogger, not the plain ILogger<T> that DI injects by
+// default — grab it via ILoggerFactory instead (see "Ambient properties" in the
+// Core README for why, and the non-DI shortcut when you already hold an ISinkSharpLogger):
+var requestLogger = (ISinkSharpLogger)loggerFactory.CreateLogger("Orders");
+using (requestLogger.PushProperty("TenantId", tenantId))
+{
+    requestLogger.LogInformation("Processing order {OrderId}", orderId); // carries TenantId automatically
+}
+
 // Dynamic level at runtime — no restart needed
 SinkSharpLoggerFactory.SetGlobalLevel(LogLevel.Debug);  // enable debug temporarily
 SinkSharpLoggerFactory.SetGlobalLevel(LogLevel.None);   // restore startup level
 ```
+
+### appsettings.json — MinimumLevel only (v1.1.0)
+
+```json
+{
+  "SinkSharp": {
+    "MinimumLevel": {
+      "Default": "Information",
+      "Override": {
+        "Microsoft": "Warning",
+        "MyApp.Orders": "Debug"
+      }
+    }
+  }
+}
+```
+
+```csharp
+builder.Services.AddSinkSharp(options => options.ReadFrom(builder.Configuration));
+```
+
+Deliberately scoped to `MinimumLevel` only — the one piece of config most teams actually need to change without a redeploy. Sinks, enrichers and sampling stay code-only via the fluent builder above. See [SinkSharp.Core](src/SinkSharp.Core#configuration-appsettingsjson) for the full reference.
 
 ### Correlation ID — correct usage per project type
 
@@ -400,6 +447,8 @@ builder.Services.AddSinkSharpTracing(otlpOptions, tracing => tracing
 ```
 
 Every log record arrives at your backend carrying `CorrelationId`, `UserId`, `RequestPath`, `ElapsedMs`, `Environment`, and `MachineName` as structured OTel attributes — stamped in-process before export. PII masking runs before the sink sees the event, so sensitive data never leaves the application. Ready to query in Grafana, Jaeger, or Datadog without any additional configuration.
+
+As of v1.0.3, the binary Protobuf writer builds each OTLP message in a pooled `ArrayPool<byte>` buffer instead of a `List<byte>` copied to a throwaway array at every nesting level — fewer allocations per flush, same wire format.
 
 See [SinkSharp.Sinks.OpenTelemetry](src/SinkSharp.Sinks.OpenTelemetry) for the full reference and [SinkSharp.OpenTelemetrySample](samples/SinkSharp.OpenTelemetrySample) for a working Docker Compose setup.
 
